@@ -16,6 +16,7 @@ import { UpdateNotification } from './components/UpdateNotification';
 import SuggestionDeleteThinkingModal from './components/common/SuggestionDeleteThinkingModal';
 import DebugConsole from './components/debug/DebugConsole';
 import { useEffect, useState } from 'react';
+import { MotionConfig } from 'framer-motion';
 import { useConfigStore, normalizeLanguageCode } from './stores/useConfigStore';
 import { useAccountStore } from './stores/useAccountStore';
 import { useViewStore } from './stores/useViewStore';
@@ -101,6 +102,7 @@ function App() {
     const currentLang = normalizeLanguageCode(i18n.language);
     if (targetLang !== currentLang) {
       i18n.changeLanguage(targetLang);
+      document.documentElement.lang = targetLang;
       document.documentElement.dir = targetLang === 'ar' ? 'rtl' : 'ltr';
     }
   }, [config?.language]);
@@ -159,7 +161,7 @@ function App() {
     // 监听托盘显示主窗口事件
     unlistenPromises.push(
       listen('tray://show-window', async () => {
-        if (!isTauri() && useViewStore.getState().isMiniView) {
+        if (useViewStore.getState().isMiniView) {
           useViewStore.getState().setMiniView(false);
         }
       })
@@ -181,6 +183,8 @@ function App() {
     unlistenPromises.push(
       listen('app://trigger-update', () => {
         console.log('[App] Received app://trigger-update event, showing updater...');
+        setIsManualUpdateTrigger(true);
+        setManualUpdateTriggerSeq((seq) => seq + 1);
         setShowUpdateNotification(true);
       })
     );
@@ -201,6 +205,7 @@ function App() {
           if (cfg.language) {
             const normalized = normalizeLanguageCode(cfg.language);
             i18n.changeLanguage(normalized);
+            document.documentElement.lang = normalized;
             document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
           }
         }
@@ -223,6 +228,7 @@ function App() {
           if (cfg.language) {
             const normalized = normalizeLanguageCode(cfg.language);
             i18n.changeLanguage(normalized);
+            document.documentElement.lang = normalized;
             document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
           }
         }
@@ -252,6 +258,7 @@ function App() {
         const lang = event.payload.language;
         const normalized = normalizeLanguageCode(lang);
         i18n.changeLanguage(normalized);
+        document.documentElement.lang = normalized;
         document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
         const current = useConfigStore.getState().config;
         if (current) {
@@ -270,6 +277,8 @@ function App() {
 
   // Update notification state
   const [showUpdateNotification, setShowUpdateNotification] = useState(false);
+  const [isManualUpdateTrigger, setIsManualUpdateTrigger] = useState(false);
+  const [manualUpdateTriggerSeq, setManualUpdateTriggerSeq] = useState(0);
 
   // Check for updates on startup
   useEffect(() => {
@@ -280,6 +289,7 @@ function App() {
         console.log('[App] Should check updates:', shouldCheck);
 
         if (shouldCheck) {
+          setIsManualUpdateTrigger(false);
           setShowUpdateNotification(true);
           // 我们这里只负责显示通知组件，通知组件内部会去调用 check_for_updates
           // 我们在显示组件后，标记已经检查过了（即便失败或无更新，组件内部也会处理）
@@ -358,24 +368,35 @@ function App() {
       }
     }
     return (
-      <AdminAuthGuard>
-        <ThemeManager />
-        <MiniView />
-      </AdminAuthGuard>
+      <MotionConfig reducedMotion="user">
+        <AdminAuthGuard>
+          <ThemeManager />
+          <MiniView />
+        </AdminAuthGuard>
+      </MotionConfig>
     );
   }
 
   return (
-    <AdminAuthGuard>
-      <ThemeManager />
-      <ZoomManager />
-      <DebugConsole />
-      <SuggestionDeleteThinkingModal />
-      {showUpdateNotification && (
-        <UpdateNotification onClose={() => setShowUpdateNotification(false)} />
-      )}
-      <RouterProvider router={router} />
-    </AdminAuthGuard>
+    <MotionConfig reducedMotion="user">
+      <AdminAuthGuard>
+        <ThemeManager />
+        <ZoomManager />
+        <DebugConsole />
+        <SuggestionDeleteThinkingModal />
+        {showUpdateNotification && (
+          <UpdateNotification
+            manualTrigger={isManualUpdateTrigger}
+            manualTriggerSeq={manualUpdateTriggerSeq}
+            onClose={() => {
+              setShowUpdateNotification(false);
+              setIsManualUpdateTrigger(false);
+            }}
+          />
+        )}
+        <RouterProvider router={router} />
+      </AdminAuthGuard>
+    </MotionConfig>
   );
 }
 

@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import ModalDialog from '../common/ModalDialog';
 import { useTranslation } from 'react-i18next';
 import { request as invoke } from '../../utils/request';
+import { useConfigStore } from '../../stores/useConfigStore';
 import { Trash2, Search, X, ChevronLeft, ChevronRight, RefreshCw, User, Clock, Settings, HardDrive, Database, Check, FileWarning } from 'lucide-react';
 
 import { AppConfig, ExperimentalConfig } from '../../types/config';
@@ -11,6 +12,7 @@ import { useAccountStore } from '../../stores/useAccountStore';
 import { isTauri } from '../../utils/env';
 import { RequestDetailModal } from './RequestDetailModal';
 import { QoSStatusBadge } from '../accounts/QoSStatusBadge';
+import { isProxySuccessStatus } from '../../utils/httpStatus';
 
 // 网关前置拦截哨兵：账号列展示高亮角标与全语言可读文案
 const GATE_SENTINEL_BADGES: Record<string, { i18nKey: string; badgeClass: string }> = {
@@ -381,7 +383,7 @@ const LogTable: React.FC<LogTableProps> = ({
                 </thead>
                 <tbody className="divide-y divide-gray-100 dark:divide-base-200">
                     {logs.map((log) => {
-                        const isSuccess = log.status >= 200 && log.status < 400;
+                        const isSuccess = isProxySuccessStatus(log.status);
                         const durationText = log.duration >= 1000 ? `${(log.duration / 1000).toFixed(2)}s` : `${log.duration}ms`;
                         const durationColor = log.duration > 5000 
                             ? 'text-amber-600 dark:text-amber-400 font-medium' 
@@ -733,11 +735,10 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
 
             if (config && config.proxy) {
                 setAppConfig(config);
+                useConfigStore.getState().setConfigLocal(config);
                 setIsLoggingEnabled(config.proxy.enable_logging);
                 const healthLogsEnabled = !!config.proxy.capture_health_logs;
                 setCaptureHealthLogs(healthLogsEnabled);
-                await invoke('set_proxy_monitor_enabled', { enabled: config.proxy.enable_logging });
-                await invoke('set_proxy_capture_health_logs', { enabled: healthLogsEnabled });
             }
 
             const errorsOnly = searchFilter === '__ERROR__';
@@ -807,13 +808,15 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
     const toggleLogging = async () => {
         const newState = !isLoggingEnabled;
         try {
-            const config = await invoke<AppConfig>('load_config');
-            if (config && config.proxy) {
-                config.proxy.enable_logging = newState;
-                await invoke('save_config', { config });
-                await invoke('set_proxy_monitor_enabled', { enabled: newState });
-                setIsLoggingEnabled(newState);
-            }
+            await invoke('set_proxy_monitor_enabled', { enabled: newState });
+            setIsLoggingEnabled(newState);
+            setAppConfig(prev =>
+                prev ? { ...prev, proxy: { ...prev.proxy, enable_logging: newState } } : prev
+            );
+            useConfigStore.getState().syncConfigLocal(cfg => ({
+                ...cfg,
+                proxy: { ...cfg.proxy, enable_logging: newState },
+            }));
         } catch (e) {
             console.error("Failed to toggle logging", e);
         }
@@ -822,14 +825,16 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
     const toggleCaptureHealthLogs = async () => {
         const newState = !captureHealthLogs;
         try {
-            const config = await invoke<AppConfig>('load_config');
-            if (config && config.proxy) {
-                config.proxy.capture_health_logs = newState;
-                await invoke('save_config', { config });
-                await invoke('set_proxy_capture_health_logs', { enabled: newState });
-                setCaptureHealthLogs(newState);
-                loadData(1, filter, accountFilter);
-            }
+            await invoke('set_proxy_capture_health_logs', { enabled: newState });
+            setCaptureHealthLogs(newState);
+            setAppConfig(prev =>
+                prev ? { ...prev, proxy: { ...prev.proxy, capture_health_logs: newState } } : prev
+            );
+            useConfigStore.getState().syncConfigLocal(cfg => ({
+                ...cfg,
+                proxy: { ...cfg.proxy, capture_health_logs: newState },
+            }));
+            loadData(1, filter, accountFilter);
         } catch (e) {
             console.error("Failed to toggle capture health logs", e);
         }
@@ -1067,6 +1072,13 @@ export const ProxyMonitor: React.FC<ProxyMonitorProps> = ({ className }) => {
         setIsSavingConfig(true);
         try {
             await invoke('save_config', { config: appConfig });
+            const refreshed = await invoke<AppConfig>('load_config').catch(() => null);
+            if (refreshed && typeof refreshed === 'object' && refreshed.proxy) {
+                setAppConfig(refreshed);
+                useConfigStore.getState().setConfigLocal(refreshed);
+            } else {
+                await useConfigStore.getState().loadConfig();
+            }
             setSaveSuccess(true);
             fetchDbDiskSize();
             fetchErrorLogDiskSize();

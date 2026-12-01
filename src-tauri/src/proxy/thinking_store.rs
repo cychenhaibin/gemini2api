@@ -98,6 +98,23 @@ pub struct ThinkingRecord {
     pub context_anchor: String,
 }
 
+impl ThinkingRecord {
+    pub fn has_tool_calls(&self) -> bool {
+        !self.tool_ids.is_empty() || !self.tool_names.is_empty()
+    }
+
+    pub fn is_capturable(&self) -> bool {
+        if self.thought.trim().is_empty() && self.signature.is_none() {
+            return false;
+        }
+        is_capturable_thought(
+            &self.thought,
+            self.signature.as_deref(),
+            self.has_tool_calls(),
+        )
+    }
+}
+
 #[derive(Debug)]
 struct SessionEntry {
     turns: Vec<Arc<ThinkingRecord>>,
@@ -151,7 +168,7 @@ pub struct ThinkingStore {
 }
 
 impl ThinkingStore {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             sessions: DashMap::new(),
             watermarks: DashMap::new(),
@@ -196,13 +213,9 @@ impl ThinkingStore {
         if !crate::proxy::config::is_thinking_store_enabled() {
             return;
         }
-        if rec.thought.trim().is_empty() && rec.signature.is_none() {
-            return;
-        }
-        // Placeholder "..." / sentinel-only blocks are injected for Gemini protocol
-        // compliance. Recording them as new turns made every 300K-context request
-        // append N dummies, then prune rewrite the whole SQLite session.
-        if !is_capturable_thought(&rec.thought, rec.signature.as_deref()) {
+        // Placeholder "..." / sentinel-only blocks or degraded turns (0 thought with 188B placeholder sig)
+        // must never be recorded into the store, preventing pollution and degradation.
+        if !rec.is_capturable() {
             return;
         }
 
@@ -361,8 +374,10 @@ impl ThinkingStore {
             .entry(store_key.to_string())
             .or_insert_with(SessionEntry::new);
         if entry.turns.is_empty() && !persisted.is_empty() {
-            for p in persisted {
-                let rec = ThinkingRecord {
+            let max_turns = max_turns_per_session().max(1);
+            let mut restored: Vec<ThinkingRecord> = persisted
+                .into_iter()
+                .map(|p| ThinkingRecord {
                     fingerprint: p.fingerprint,
                     thought: p.thought,
                     signature: p.signature,
@@ -370,9 +385,20 @@ impl ThinkingStore {
                     tool_names: p.tool_names,
                     visible: p.visible,
                     context_anchor: p.context_anchor,
-                };
+                })
+                .filter(ThinkingRecord::is_capturable)
+                .collect();
+            if restored.len() > max_turns {
+                let excess = restored.len() - max_turns;
+                restored.drain(0..excess);
+            }
+            for rec in restored {
                 entry.bytes += record_bytes(&rec);
                 entry.turns.push(Arc::new(rec));
+            }
+            while entry.bytes > MAX_BYTES_PER_SESSION && entry.turns.len() > 1 {
+                let removed = entry.turns.remove(0);
+                entry.bytes = entry.bytes.saturating_sub(record_bytes(&removed));
             }
             tracing::info!(
                 "[ThinkingStore] Restored {} turns from SQLite L2 for session {}",
@@ -385,6 +411,7 @@ impl ThinkingStore {
         entry.last_persist_touch = Instant::now();
         let turns = entry.turns.clone();
         drop(entry);
+        self.maybe_evict(store_key);
         if loaded_len > 0 {
             let _ = crate::modules::proxy_db::touch_thinking_session(store_key);
         }
@@ -1027,13 +1054,38 @@ impl ThinkingStore {
                 continue;
             };
 
+            let existing_is_meaningful = is_meaningful_thought(&turn.existing_thought);
+            let rec_is_meaningful = is_meaningful_thought(&rec.thought);
+
+            // 1. 若本地记录既无实质思考又无工具调用，该记录无任何可回填内容，直接跳过
+            if !rec_is_meaningful && !rec.has_tool_calls() {
+                continue;
+            }
+
+            // 2. 若历史轮次中已存在客户端发送的实质思考块，而本地记录并无实质思考（纯 FC 轮），绝不剥离现有实质思考块！
+            if existing_is_meaningful && !rec_is_meaningful {
+                let has_unvalidated_function_call = parts
+                    .iter()
+                    .any(|p| p.get("functionCall").is_some() && !part_has_signature(p));
+                if has_unvalidated_function_call && rec.has_tool_calls() {
+                    let fallback = rec
+                        .signature
+                        .as_deref()
+                        .filter(|s| is_real_signature(s) && is_likely_gemini_signature(s));
+                    place_turn_signature_scoped(&mut *parts, fallback, true, Some(store_key));
+                }
+                continue;
+            }
+
             let has_unvalidated_function_call = parts
                 .iter()
                 .any(|p| p.get("functionCall").is_some() && !part_has_signature(p));
 
             let should_replace = is_placeholder_thought(&turn.existing_thought)
-                || turn.existing_thought.len() < rec.thought.len()
-                || (rec.signature.is_some() && !parts.iter().any(|p| part_has_signature(p)))
+                || (rec_is_meaningful && turn.existing_thought.len() < rec.thought.len())
+                || (rec_is_meaningful
+                    && rec.signature.is_some()
+                    && !parts.iter().any(|p| part_has_signature(p)))
                 || has_unvalidated_function_call;
 
             if !should_replace {
@@ -1042,8 +1094,7 @@ impl ThinkingStore {
 
             parts.retain(|p| p.get("thought").and_then(|t| t.as_bool()) != Some(true));
 
-            let has_meaningful_thought =
-                !is_placeholder_thought(&rec.thought) && !rec.thought.trim().is_empty();
+            let has_meaningful_thought = rec_is_meaningful;
 
             let is_claude_target = target_model
                 .map(|m| m.to_lowercase().contains("claude"))
@@ -1149,10 +1200,8 @@ impl ThinkingStore {
                     parts.insert(0, thought_part);
                     restored += 1;
                 }
-            } else {
-                // 【2026-09-27】无实质思考内容（占位/空思考）：绝不注入 "..." 占位思考块！
-                // 官方标准形态为「无思考块 + 锚点带签名」（baogao.txt 9/24 轮）。
-                // 首个非思考 part 作为锚点正常承接该轮签名。
+            } else if rec.has_tool_calls() {
+                // 纯 FC 轮：无思考文本，仅工具调用锚点承接该轮签名，绝不计入 restored 思考块计数！
                 if is_claude_target {
                     let fallback = rec
                         .signature
@@ -1170,11 +1219,7 @@ impl ThinkingStore {
                         .signature
                         .as_deref()
                         .filter(|s| is_real_signature(s) && is_likely_gemini_signature(s));
-                    if place_turn_signature_scoped(&mut *parts, fallback, true, Some(store_key))
-                        .is_some()
-                    {
-                        restored += 1;
-                    }
+                    place_turn_signature_scoped(&mut *parts, fallback, true, Some(store_key));
                 }
             }
         }
@@ -1487,6 +1532,29 @@ impl ThinkingStore {
             .map(|e| (e.turns.len(), e.bytes))
     }
 
+    /// 估算内存思维库中当前会话缓存的历史思考块与签名体积（tokens）。
+    /// 仅读取 L1 内存状态（零磁盘 I/O），供 `/v1/messages/count_tokens` 补偿回填开销 (Fixes #4024)。
+    pub fn estimate_session_thinking_tokens(&self, store_key: &str) -> u32 {
+        let Some(entry) = self.sessions.get(store_key) else {
+            return 0;
+        };
+        let mut total = 0u32;
+        for rec in &entry.turns {
+            total = total
+                .saturating_add(crate::proxy::pipeline::estimator::estimate_tokens_from_str(
+                    &rec.thought,
+                ))
+                .saturating_add(
+                    rec.signature
+                        .as_deref()
+                        .map(crate::proxy::pipeline::estimator::estimate_tokens_from_str)
+                        .unwrap_or(0),
+                )
+                .saturating_add(100);
+        }
+        total
+    }
+
     pub fn clear(&self) {
         self.sessions.clear();
     }
@@ -1690,15 +1758,24 @@ impl TurnAccumulator {
         }
     }
 
+    pub fn has_tool_calls(&self) -> bool {
+        !self.tool_ids.is_empty() || !self.tool_names.is_empty()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.thought.trim().is_empty() && self.signature.is_none()
     }
 
     fn should_capture(&self) -> bool {
-        !self.is_empty() && is_capturable_thought(&self.thought, self.signature.as_deref())
+        !self.is_empty()
+            && is_capturable_thought(
+                &self.thought,
+                self.signature.as_deref(),
+                self.has_tool_calls(),
+            )
     }
 
-    fn into_record(self) -> ThinkingRecord {
+    pub(crate) fn into_record(self) -> ThinkingRecord {
         let fp = fingerprint(&self.visible, &self.tool_ids, &self.tool_names);
         let context_anchor = if self.context_anchor.trim().is_empty() {
             "root".to_string()
@@ -1797,20 +1874,22 @@ fn contents_have_capturable_thought(contents: &[Value]) -> bool {
         let Some(parts) = content.get("parts").and_then(|p| p.as_array()) else {
             continue;
         };
+        let has_tool_calls = parts.iter().any(|p| p.get("functionCall").is_some());
         for part in parts {
             let is_thought = part
                 .get("thought")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if !is_thought {
-                continue;
-            }
-            let text = part.get("text").and_then(|t| t.as_str()).unwrap_or("");
-            let sig = part
-                .get("thoughtSignature")
-                .or_else(|| part.get("thought_signature"))
-                .and_then(|s| s.as_str());
-            if is_capturable_thought(text, sig) {
+            if is_thought {
+                let text = part.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                let sig = part
+                    .get("thoughtSignature")
+                    .or_else(|| part.get("thought_signature"))
+                    .and_then(|s| s.as_str());
+                if is_capturable_thought(text, sig, has_tool_calls) {
+                    return true;
+                }
+            } else if has_tool_calls && part_has_signature(part) {
                 return true;
             }
         }
@@ -3322,17 +3401,13 @@ pub fn extract_think_tags(text: &str) -> Option<(String, String)> {
     None
 }
 
-fn is_capturable_thought(thought: &str, signature: Option<&str>) -> bool {
-    // 占位符或纯空白思考绝不可捕获为新的持久化思考记录！
-    if is_placeholder_thought(thought) || thought.trim().is_empty() {
-        // [DECOUPLE 2026-09-26] 官方新规：任何 model 轮都可能返回签名（正文轮 / 工具轮 / 纯思考轮）。
-        // 纯 fc 轮（无思考文本）只要携带真实签名，也必须入库——否则下一轮锚点回填时找不到签名。
-        return signature.is_some_and(is_real_signature);
-    }
-    if signature.is_some_and(is_real_signature) {
+fn is_capturable_thought(thought: &str, signature: Option<&str>, has_tool_calls: bool) -> bool {
+    if is_meaningful_thought(thought) {
         return true;
     }
-    is_meaningful_thought(thought)
+    // 纯 FC 轮（无实质思考文本）只要携带真实签名，可以入库承载工具调用签名；
+    // 非 FC 的纯文本降级轮（thought 为空且无工具调用），哪怕上游返回 188 字节的占位签名，也绝不入库！
+    has_tool_calls && signature.is_some_and(is_real_signature)
 }
 
 fn record_bytes(rec: &ThinkingRecord) -> usize {
@@ -3388,6 +3463,14 @@ fn can_merge_records(last: &ThinkingRecord, rec: &ThinkingRecord) -> bool {
 }
 
 fn is_stronger_record(new: &ThinkingRecord, old: &ThinkingRecord) -> bool {
+    let new_meaningful = is_meaningful_thought(&new.thought);
+    let old_meaningful = is_meaningful_thought(&old.thought);
+    if old_meaningful && !new_meaningful {
+        return false;
+    }
+    if !old_meaningful && new_meaningful {
+        return true;
+    }
     new.thought.len() > old.thought.len()
         || new.signature.as_ref().map(|s| s.len()).unwrap_or(0)
             > old.signature.as_ref().map(|s| s.len()).unwrap_or(0)
@@ -5680,6 +5763,134 @@ mod tests {
 
         let _ = crate::modules::proxy_db::delete_thinking_records_for_session(key);
     }
+
+    #[test]
+    fn test_issue_3997_reject_degraded_text_turn_with_placeholder_sig() {
+        // ~188 字节的占位签名 (Base64 protobuf 格式，非空但无实质思考)
+        let placeholder_sig = "EhcBFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAX";
+        assert!(placeholder_sig.len() >= 32);
+
+        // 1. 无工具调用的普通文本轮次，即便携带 >= 32 字节占位签名，也绝不可被捕获
+        assert!(!is_capturable_thought("", Some(placeholder_sig), false));
+        assert!(!is_capturable_thought("   ", Some(placeholder_sig), false));
+
+        let rec = ThinkingRecord {
+            fingerprint: "txt_only".to_string(),
+            thought: "".to_string(),
+            signature: Some(placeholder_sig.to_string()),
+            tool_ids: Vec::new(),
+            tool_names: Vec::new(),
+            visible: "Hello world".to_string(),
+            context_anchor: "".to_string(),
+        };
+        assert!(
+            !rec.is_capturable(),
+            "Degraded text turn must not be capturable"
+        );
+
+        let store = ThinkingStore::new();
+        let key = "test_issue_3997_reject";
+        store.record(key, rec);
+
+        // 内存中不应存在任何记录
+        let turn_count = store.sessions.get(key).map(|s| s.turns.len()).unwrap_or(0);
+        assert_eq!(turn_count, 0, "Store must reject degraded text record");
+    }
+
+    #[test]
+    fn test_issue_3997_allow_pure_tool_call_with_signature() {
+        let real_sig = "EhcBFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAX";
+
+        // 纯 FC 轮次携带有效签名允许捕获，用于承载 tool call 签名回填
+        assert!(is_capturable_thought("", Some(real_sig), true));
+
+        let rec = ThinkingRecord {
+            fingerprint: "fc_only".to_string(),
+            thought: "".to_string(),
+            signature: Some(real_sig.to_string()),
+            tool_ids: vec!["call_123".to_string()],
+            tool_names: vec!["bash".to_string()],
+            visible: "".to_string(),
+            context_anchor: "call_123".to_string(),
+        };
+        assert!(
+            rec.is_capturable(),
+            "Pure FC turn with signature must be capturable"
+        );
+
+        let store = ThinkingStore::new();
+        let key = "test_issue_3997_allow_fc";
+        store.record(key, rec);
+
+        let turn_count = store.sessions.get(key).map(|s| s.turns.len()).unwrap_or(0);
+        assert_eq!(turn_count, 1, "Store should retain pure FC record");
+        let _ = crate::modules::proxy_db::delete_thinking_records_for_session(key);
+    }
+
+    #[test]
+    fn test_issue_3997_do_not_strip_client_meaningful_thought() {
+        let store = ThinkingStore::new();
+        let key = "test_issue_3997_no_strip";
+
+        // 假设历史上有一次被捕获的纯 FC 记录（无思考文本）
+        let fc_rec = ThinkingRecord {
+            fingerprint: "fc_rec".to_string(),
+            thought: "".to_string(),
+            signature: Some("EhcBFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAXABcAFwAX".to_string()),
+            tool_ids: vec!["call_abc".to_string()],
+            tool_names: vec!["read_file".to_string()],
+            visible: "".to_string(),
+            context_anchor: "call_abc".to_string(),
+        };
+        store.record(key, fc_rec);
+
+        // 客户端在当前请求历史中自带了实质思考块（例如来自 OpenAI/Claude Code 的推理内容）
+        let mut gemini_contents = vec![
+            json!({
+                "role": "user",
+                "parts": [{ "text": "Please read file" }]
+            }),
+            json!({
+                "role": "model",
+                "parts": [
+                    { "thought": true, "text": "Client reasoning: thinking about what file to read step by step..." },
+                    { "functionCall": { "name": "read_file", "id": "call_abc", "args": { "path": "test.txt" } } }
+                ]
+            }),
+            json!({
+                "role": "user",
+                "parts": [{ "functionResponse": { "name": "read_file", "response": { "content": "hello" } } }]
+            }),
+        ];
+
+        let restored = store.restore_gemini_contents_with_model(
+            key,
+            &mut gemini_contents,
+            Some("gemini-3.8-flash-tiered"),
+        );
+
+        // 因为客户端已有实质思考块，且 store 记录为无思考块的 FC 记录：
+        // 绝不能剥离客户端的思考块，且 restored 计数不应增加
+        assert_eq!(
+            restored, 0,
+            "Pure FC turn must not count as restored thinking block"
+        );
+
+        let model_parts = gemini_contents[1]["parts"].as_array().expect("parts");
+        let thought_part = model_parts
+            .iter()
+            .find(|p| p.get("thought").and_then(|t| t.as_bool()) == Some(true));
+        assert!(
+            thought_part.is_some(),
+            "Existing client thought MUST NOT be stripped!"
+        );
+        assert_eq!(
+            thought_part.unwrap()["text"],
+            "Client reasoning: thinking about what file to read step by step..."
+        );
+
+        let _ = crate::modules::proxy_db::delete_thinking_records_for_session(key);
+    }
 }
 
 /// 官方报文对齐回归测试：五种 part 排列下签名锚点必须与真机一致。
@@ -6989,5 +7200,24 @@ mod signature_placement_tests {
             compute_causal_anchor(Some(&model_role_fr)),
             "functionResponse turn causal anchor must match across user/model role normalization"
         );
+    }
+
+    #[test]
+    fn test_estimate_session_thinking_tokens() {
+        let store_key = format!("t:estimate-thinking-{}", uuid::Uuid::new_v4());
+        let store = ThinkingStore::new();
+        assert_eq!(store.estimate_session_thinking_tokens(&store_key), 0);
+
+        let sig = format!("ErQD{}", "a".repeat(96));
+        let mut acc = TurnAccumulator::new();
+        acc.ingest_part(&json!({ "thought": true, "text": "x".repeat(400) }));
+        acc.ingest_part(&json!({ "text": "visible answer", "thoughtSignature": sig }));
+        store.record(&store_key, acc.into_record());
+
+        let est = store.estimate_session_thinking_tokens(&store_key);
+        // 400 ASCII chars (~100 tokens) + 100 signature chars (~25 tokens) + 100 base = 225 tokens
+        assert_eq!(est, 225);
+
+        let _ = crate::modules::proxy_db::delete_thinking_records_for_session(&store_key);
     }
 }
